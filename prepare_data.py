@@ -45,8 +45,8 @@ def main():
     p.add_argument("--out_dir", type=str, default="data/fineweb_tiny")
     p.add_argument("--max_tokens", type=int, default=2_000_000, help="Stop after writing this many tokens")
     p.add_argument("--shard_size", type=int, default=500_000, help="Tokens per .npy shard")
-    p.add_argument("--doc_batch", type=int, default=1024, help="Documents tokenized per multi-threaded batch")
-    p.add_argument("--threads", type=int, default=min(16, os.cpu_count() or 4))
+    p.add_argument("--doc_batch", type=int, default=2048, help="Documents tokenized per multi-threaded batch")
+    p.add_argument("--threads", type=int, default=min(64, os.cpu_count() or 4))
     args = p.parse_args()
 
     if args.max_tokens < 2 * args.shard_size:
