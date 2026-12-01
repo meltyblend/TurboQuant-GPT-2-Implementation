@@ -4,9 +4,9 @@ A from-scratch PyTorch implementation of **GPT-2 (124M)** paired with a pluggabl
 
 The transformer model, uncompressed KV cache, bit-packer, and TurboQuant compression pipeline (random orthogonal rotation, Lloyd-Max scalar codebooks, 1-bit QJL residual correction, and FP16 attention-sink protection) are built as clean, standalone modules so every component can be tested and benchmarked independently.
 
-> **Status:** Core GPT-2 architecture, KV cache, real bit-packing, and full TurboQuant (`TurboQuant_mse` + `TurboQuant_prod` + attention sinks) inference benchmarks are complete and verified on pretrained GPT-2 weights. Next up: building a standalone FineWeb-Edu 10B training pipeline (`train.py`) with checkpoint resume for single-GPU cloud runs.
+> **Status:** Core GPT-2 architecture, KV cache, real bit-packing, full TurboQuant (`TurboQuant_mse` + `TurboQuant_prod` + attention sinks), and the FineWeb-Edu 10B DDP training pipeline (`prepare_data.py` + `train.py`) are complete and smoke-tested locally. Full 10B-token FineWeb-Edu pretraining is launching on **Lambda Cloud `4x H100 (80 GB SXM5)`**.
 
-> **Hardware note:** All inference, KV-cache, and TurboQuant development runs locally on a single **RTX 4070 Super (12 GB)**. Full 10B-token FineWeb-Edu pretraining is planned on a single cloud GPU (e.g., Google Colab **G4** — NVIDIA RTX PRO 6000 Blackwell, 96 GB VRAM — or equivalent single-GPU node).
+> **Hardware note:** Local development, KV-cache/TurboQuant inference benchmarks, and training smoke tests run on a single **NVIDIA RTX 4070 Super (12 GB)**. Full 10B-token pretraining runs on **Lambda Cloud `4x NVIDIA H100 (80 GB SXM5)`** (104 vCPUs, 900 GiB RAM, 11 TiB NVMe SSD, Lambda Stack 24.04) via PyTorch DDP (`torchrun`).
 
 ---
 
@@ -33,6 +33,8 @@ MyGPT2.py                Clean GPT-2 model (124M–1.5B configs), HF weight load
 kv_cache.py              Uncompressed FP32 KVCache baseline (seq_len, update, memory_bytes)
 bitpack.py               Real 1-, 2-, 3-, and 4-bit packing/unpacking into compact uint8 tensors
 turboquant.py            Random rotation, Lloyd-Max codebook, 1-bit QJL, and TurboQuantKVCache
+prepare_data.py          Multi-threaded Rust (`tiktoken`) FineWeb-Edu / TinyStories shard tokenizer
+train.py                 Single-GPU & multi-GPU DDP (`torchrun`) GPT-2 trainer with atomic save/resume
 generate.py              Greedy cached vs. uncached generation speed & memory benchmark
 test_kv_cache.py         Numerical equivalence tests (prefill + 1-by-1 decode + chunked prefill)
 test_turboquant_gpt2.py  End-to-end GPT-2 perplexity, KL divergence, top-1, and VRAM benchmark
@@ -80,6 +82,50 @@ python generate.py              # Cached vs. uncached 150-token generation & mem
 python bitpack.py               # Verify lossless 1/2/3/4-bit packing & real byte sizes
 python turboquant.py            # Verify rotation, Lloyd-Max distortion, and QJL bias removal
 python test_turboquant_gpt2.py  # End-to-end GPT-2 perplexity, KL, top-1 & real VRAM benchmark
+```
+
+---
+
+## Training Setup & Cloud Hardware
+
+### Training Recipe (`train.py` + `prepare_data.py`)
+- **Dataset:** [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) (`sample-10BT`), streamed and tokenized via `prepare_data.py` using multi-threaded Rust `tiktoken` into compact `uint16` `.npy` shards (`val_000000.npy` + `train_000001..99.npy`, 100M tokens / 200 MB per shard, `<|endoftext|>` = `50256` document delimiters).
+- **Model & Precision:** GPT-2 124M (`vocab_size=50304` padded to a multiple of 64 for Tensor Core efficiency; `124,475,904` parameters), `bfloat16` autocast, TF32 matmuls, and `torch.compile`.
+- **Optimization:** Fused `AdamW` (`betas=(0.9, 0.95)`, `weight_decay=0.1` on 2D weights/embeddings only, `0.0` on biases and LayerNorms), gradient norm clipping at `1.0`, linear warmup (`715` steps) + cosine decay (`6e-4 → 6e-5`) over `19,073` steps (`524,288` tokens/step ≈ `10B` tokens).
+- **Multi-GPU DDP & Checkpointing:** Auto-detects `torchrun` DDP (NCCL/NVLink) with lockstep non-overlapping `ShardDataLoader` slicing, deferred `require_backward_grad_sync` on accumulation micro-steps, and atomic `latest.pt.tmp → latest.pt` save/resume (restoring model, optimizer, step, and exact shard position).
+
+### Hardware Configuration
+
+| Stage | Hardware | Batch Config | Notes |
+| :--- | :--- | :--- | :--- |
+| **Local dev & smoke test** | 1× NVIDIA RTX 4070 Super (12 GB) | `B=4, T=256`, `4,096` tok/step | 2M-token FineWeb-Edu slice tokenized in `2s` (`820K tok/s`); 40-step run dropped `val_loss` `10.95 → 7.73` (`val_ppl 57,215 → 2,274`) at `~33.5K tok/s` |
+| **Full 10B pretraining** | **Lambda Cloud `4x H100 (80 GB SXM5)`** (104 vCPUs, 900 GiB RAM, 11 TiB NVMe SSD, Lambda Stack 24.04) | `B=64/gpu, T=1024`, `grad_accum=2` (`524,288` tok/step) | Launched via `torchrun --standalone --nproc_per_node=4 train.py --compile --resume` |
+
+### Running Training
+
+```bash
+# 1) Tokenize FineWeb-Edu 10B into uint16 shards (100M tokens/shard)
+python3 prepare_data.py \
+    --dataset fineweb-edu \
+    --out_dir data/fineweb10B \
+    --max_tokens 10000000000 \
+    --shard_size 100000000 \
+    --threads 64
+
+# 2) Train on 4x H100 via PyTorch DDP
+torchrun --standalone --nproc_per_node=4 train.py \
+    --data_dir data/fineweb10B \
+    --out_dir checkpoints \
+    --micro_batch_size 64 \
+    --seq_len 1024 \
+    --total_batch_size 524288 \
+    --max_steps 19073 \
+    --warmup_steps 715 \
+    --eval_every 250 \
+    --save_every 500 \
+    --milestone_every 5000 \
+    --compile \
+    --resume
 ```
 
 ---
@@ -176,8 +222,9 @@ Evaluated on a 308-token passage (64-token prefill, 244 next-token predictions, 
 | 3 | Lloyd-Max scalar codebook quantization (`TurboQuant_mse`) | Complete |
 | 4 | 1-bit QJL residual correction (`TurboQuant_prod`) & attention sinks | Complete |
 | 5 | Real 1/2/3/4-bit packing & VRAM verification (`bitpack.py`) | Complete |
-| 6 | Standalone FineWeb-Edu 10B training pipeline (`train.py`) with save/resume | Planned |
-| 7 | Full-corpus perplexity & HellaSwag evaluation (pretrained + custom-trained) | Planned |
+| 6 | FineWeb-Edu 10B streaming tokenizer & DDP training pipeline (`prepare_data.py`, `train.py`) | Complete |
+| 7 | Full 10B-token GPT-2 124M pretraining on Lambda Cloud `4x H100 (80 GB SXM5)` | In progress |
+| 8 | Full-corpus perplexity & HellaSwag evaluation (pretrained + custom-trained checkpoints) | Planned |
 
 ---
 
@@ -205,4 +252,4 @@ Evaluated on a 308-token passage (64-token prefill, 244 next-token predictions, 
 
 **Datasets & Infrastructure**
 - *FineWeb-Edu*. [Hugging Face Datasets](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu)
-- *Google Colab (G4 / RTX PRO 6000 Blackwell)*. [colab.research.google.com](https://colab.research.google.com)
+- *Lambda Cloud (`4x H100 80 GB SXM5` / Lambda Stack 24.04)*. [lambda.ai](https://lambda.ai/)
