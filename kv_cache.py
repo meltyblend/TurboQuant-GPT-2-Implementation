@@ -40,7 +40,7 @@ class KVCache:
                 #numel() = count of numbers, element_size() =bytes per number 4 for f32
                 total += k_tensor.numel() * k_tensor.element_size()
                 total += v_tensor.numel() * v_tensor.element_size()
-            return total
+        return total
 
 if __name__ ==  "__main__":
     # small standalone test with fake random tensors (no gpt2 is used here)
