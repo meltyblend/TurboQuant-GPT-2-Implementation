@@ -2,6 +2,10 @@ TQGPT-venv/
 __pycache__/
 *.pt
 *.bin
+*.npy
+data/
+checkpoints/
+ckpts_test/
 
 input.txt
 edu_fineweb10B/
