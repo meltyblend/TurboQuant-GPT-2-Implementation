@@ -246,6 +246,17 @@ class GPT2(nn.Module):
 
         return model
 
+    @classmethod
+    def from_checkpoint(cls, path, device="cpu"):
+        """Load a GPT2 checkpoint saved by train.py."""
+        ckpt = torch.load(path, map_location=device, weights_only=False)
+        cfg = ckpt["config"]
+        config = GPT2Config(**cfg) if isinstance(cfg, dict) else cfg
+        model = cls(config)
+        state = {k.removeprefix("_orig_mod."): v for k, v in ckpt["model"].items()}
+        model.load_state_dict(state)
+        return model.to(device)
+
 
 if __name__ == "__main__":
     # Self-test: load the pretrained weights and compare against Hugging Face.

@@ -1,3 +1,4 @@
+import argparse
 import math
 import tiktoken
 import torch
@@ -40,8 +41,17 @@ def compute_metrics(logits, ref_logits, targets):
 
 
 if __name__ == "__main__":
+    p = argparse.ArgumentParser(description="Benchmark TurboQuant KV-cache compression on GPT-2")
+    p.add_argument("--checkpoint", type=str, default=None, help="Path to train.py checkpoint (.pt); omit for OpenAI gpt2")
+    args = p.parse_args()
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = GPT2.from_pretrained("gpt2").to(device).eval()
+    if args.checkpoint:
+        print(f"Loading custom checkpoint: {args.checkpoint}")
+        model = GPT2.from_checkpoint(args.checkpoint, device=device).eval()
+    else:
+        print("Loading pretrained OpenAI gpt2 weights")
+        model = GPT2.from_pretrained("gpt2").to(device).eval()
 
     enc = tiktoken.get_encoding("gpt2")
     # ~250-token passage so perplexity is meaningful and sink overhead is realistic
