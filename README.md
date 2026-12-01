@@ -35,7 +35,8 @@ bitpack.py               Real 1-, 2-, 3-, and 4-bit packing/unpacking into compa
 turboquant.py            Random rotation, Lloyd-Max codebook, 1-bit QJL, and TurboQuantKVCache
 prepare_data.py          Multi-threaded Rust (`tiktoken`) FineWeb-Edu / TinyStories shard tokenizer
 train.py                 Single-GPU & multi-GPU DDP (`torchrun`) GPT-2 trainer with atomic save/resume
-generate.py              Greedy cached vs. uncached generation speed & memory benchmark
+generate.py              Greedy / sampled cached generation speed & memory benchmark
+chat.py                  Interactive live-streaming CLI (completion & multi-turn Q&A with TurboQuant)
 test_kv_cache.py         Numerical equivalence tests (prefill + 1-by-1 decode + chunked prefill)
 test_turboquant_gpt2.py  End-to-end GPT-2 perplexity, KL divergence, top-1, and VRAM benchmark
 requirements.txt         Python dependencies
@@ -82,6 +83,86 @@ python generate.py              # Cached vs. uncached 150-token generation & mem
 python bitpack.py               # Verify lossless 1/2/3/4-bit packing & real byte sizes
 python turboquant.py            # Verify rotation, Lloyd-Max distortion, and QJL bias removal
 python test_turboquant_gpt2.py  # End-to-end GPT-2 perplexity, KL, top-1 & real VRAM benchmark
+```
+
+---
+
+## How to Use the Model
+
+You can run the model with **either** OpenAI's pretrained GPT-2 weights (downloaded automatically when `--checkpoint` is omitted) **or** your own checkpoint trained with `train.py` (`--checkpoint gpt2_fineweb10B.pt`).
+
+*Note: Both OpenAI GPT-2 and our FineWeb-Edu 10B checkpoint are **pretrained base language models** (not instruction/chat fine-tuned). They work best as text completers—start an explanation or sentence, or use `--mode qa` for few-shot `Q: / A:` prompting.*
+
+### 1. Interactive Live Streaming (`chat.py`)
+
+Loads the model once onto your GPU and streams tokens live with real-time speed and KV-cache memory stats:
+
+```bash
+# Quickest start — OpenAI pretrained GPT-2 + 4-bit TurboQuant (no local checkpoint needed)
+python chat.py --turboquant_bits 4
+
+# Your own trained checkpoint + 4-bit bit-packed TurboQuant
+python chat.py --checkpoint gpt2_fineweb10B.pt --turboquant_bits 4
+
+# Multi-turn Q&A mode (few-shot Q:/A: primer + persistent KV cache)
+python chat.py --checkpoint gpt2_fineweb10B.pt --turboquant_bits 4 --mode qa
+```
+
+Commands available inside `chat.py`:
+
+| Command | Effect |
+| :--- | :--- |
+| `/mode complete` or `/mode qa` | Switch between raw text completion and multi-turn `Q: / A:` mode |
+| `/bits 0\|2\|3\|4` | Switch between uncompressed FP32 (`0`) and bit-packed TurboQuant (`2`, `3`, `4`) |
+| `/temp <float>` | Set sampling temperature (`0` = greedy, `0.7–0.9` = natural) |
+| `/tokens <int>` | Set max new tokens generated per turn |
+| `/reset` | Clear the KV cache and conversation history |
+| `/quit` | Exit |
+
+### 2. One-Shot Generation & Benchmarks (`generate.py`, `test_turboquant_gpt2.py`)
+
+```bash
+# Generate with OpenAI pretrained GPT-2 + uncompressed FP32 KV cache
+python generate.py --prompt "Black holes are regions of spacetime where" --temperature 0.8
+
+# Generate with your own trained checkpoint + 4-bit bit-packed TurboQuant KV cache
+python generate.py \
+    --checkpoint gpt2_fineweb10B.pt \
+    --turboquant_bits 4 \
+    --sink_tokens 4 \
+    --temperature 0.8 \
+    --top_k 50 \
+    --max_new_tokens 200 \
+    --prompt "Photosynthesis is the process by which"
+
+# Run the full TurboQuant PPL / KL / VRAM benchmark on a custom checkpoint
+python test_turboquant_gpt2.py --checkpoint gpt2_fineweb10B.pt
+```
+
+| Flag (`generate.py`) | Default | Purpose |
+| :--- | :---: | :--- |
+| `--checkpoint` | `None` | Path to a `.pt` checkpoint from `train.py` (omit to use OpenAI `gpt2`) |
+| `--prompt` | built-in | Starting text for the model to continue |
+| `--max_new_tokens` | `150` | Number of new tokens to generate |
+| `--temperature` | `0.0` | `0.0` = greedy `argmax` (deterministic); `0.7–0.9` = natural sampling |
+| `--top_k` | `50` | Restricts sampling to the top-k most likely next tokens |
+| `--turboquant_bits` | `0` | `0` = FP32 `KVCache`; `2`, `3`, or `4` = bit-packed `TurboQuantKVCache` |
+| `--sink_tokens` | `4` | Number of initial attention-sink tokens kept in FP16 |
+| `--use_qjl` | `False` | Enables 1-bit QJL residual correction on Keys (`TurboQuant_prod`) |
+
+### 3. Using the Model Directly in Python
+
+```python
+import torch
+from MyGPT2 import GPT2
+from turboquant import TurboQuantKVCache
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+model = GPT2.from_checkpoint("gpt2_fineweb10B.pt", device=device).eval()  # or GPT2.from_pretrained("gpt2")
+cache = TurboQuantKVCache(model.config.n_layer, head_dim=64, bits=4, use_qjl=False, sink_tokens=4, device=device)
+
+# Prefill prompt, then decode one token at a time with `kv_cache=cache`
+logits, _ = model(prompt_ids, kv_cache=cache)
 ```
 
 ---
