@@ -66,7 +66,7 @@ class CausalSelfAttention(nn.Module):
         self.c_proj = nn.Linear(config.n_embd, config.n_embd)
         self.c_proj.is_residual_proj = True
 
-    def forward(self, x):
+    def forward(self, x, kv_cache=None, layer_idx=None):
         B, T, C = x.shape
 
         q, k, v = self.c_attn(x).split(self.n_embd, dim=2)
@@ -76,11 +76,27 @@ class CausalSelfAttention(nn.Module):
         k = k.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
         v = v.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
 
-        # k and v are exactly what a KV cache stores, so this is where the
-        # cache (and TurboQuant's compression of it) will plug in.
+        #1. save the new k,v and get back all k, v seen so far
+        if kv_cache is not None:
+            k, v = kv_cache.update(layer_idx, k, v)
 
-        # fused flash-attention kernel with the causal mask built in
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        #2. how many tokens were in the cache before this step
+        # total keys = k.size(2), new tokens = T, past_len = k.size(2) - T
+        past_len = k.size(2) - T
+
+        #3. picking the right causal mask for the shape of q (T) vs k (past_len + T)
+        if past_len == 0:
+            # prefill or no cache: square (TxT) attention use built in causal mask
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        elif T == 1:
+            #single token decode: this 1 token is at the end, so it can see all keys
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        else:
+            #multi token chunked prefil (adding 4 new tokens to 10 cached ones)
+            q_pos = torch.arange(past_len, past_len + T, device=x.device).unsqueeze(1)
+            k_pos = torch.arange(k.size(2), device=x.device).unsqueeze(0)
+            attn_mask = k_pos <= q_pos # true = allowed to attend
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
 
         # (B, n_head, T, head_dim) -> (B, T, C)
         y = y.transpose(1, 2).contiguous().view(B, T, C)
@@ -115,8 +131,9 @@ class TransformerBlock(nn.Module):
         self.ln_2 = nn.LayerNorm(config.n_embd)
         self.mlp = FeedForward(config)
 
-    def forward(self, x):
-        x = x + self.attn(self.ln_1(x))
+    def forward(self, x, kv_cache=None, layer_idx=None):
+        # forwards kv_cache and layer_idx into self.attn 
+        x = x + self.attn(self.ln_1(x), kv_cache=kv_cache, layer_idx=layer_idx)
         x = x + self.mlp(self.ln_2(x))
         return x
 
@@ -162,21 +179,28 @@ class GPT2(nn.Module):
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, idx, targets=None):
+    def forward(self, idx, targets=None, kv_cache=None):
         """
         idx:     (B, T) token ids
         targets: optional (B, T) next-token ids; when given, the loss is computed too
         returns: logits of shape (B, T, vocab_size), and the loss (or None)
         """
         B, T = idx.shape
-        if T > self.config.block_size:
-            raise ValueError(f"sequence length {T} exceeds block_size {self.config.block_size}")
 
-        pos = torch.arange(T, device=idx.device)
+        # how many tokens already cached
+        past_len = kv_cache.seq_len if kv_cache is not None else 0
+
+        #checking the total length
+        if past_len + T > self.config.block_size:
+            raise ValueError(f"sequence length {past_len + T} exceeds block_size {self.config.block_size}")
+
+        #offset positions
+        pos = torch.arange(past_len, past_len + T, device=idx.device)
         x = self.transformer.wte(idx) + self.transformer.wpe(pos)  # (B, T, n_embd)
 
-        for block in self.transformer.h:
-            x = block(x)
+        #passing layer_idx and cache
+        for layer_idx, block in enumerate(self.transformer.h):
+            x = block(x, kv_cache=kv_cache, layer_idx=layer_idx)
 
         x = self.transformer.ln_f(x)
         logits = self.lm_head(x)  # (B, T, vocab_size)
