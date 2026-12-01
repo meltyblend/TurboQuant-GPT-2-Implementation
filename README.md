@@ -4,7 +4,7 @@ A from-scratch PyTorch implementation of **GPT-2 (124M)** paired with a pluggabl
 
 The transformer model, uncompressed KV cache, bit-packer, and TurboQuant compression pipeline (random orthogonal rotation, Lloyd-Max scalar codebooks, 1-bit QJL residual correction, and FP16 attention-sink protection) are built as clean, standalone modules so every component can be tested and benchmarked independently.
 
-> **Status:** Complete! From-scratch GPT-2 124M architecture, pluggable KV cache, real 1/2/3/4-bit packing, full TurboQuant (`TurboQuant_mse` + `TurboQuant_prod` + attention sinks), and full 10B-token FineWeb-Edu pretraining on **Lambda Cloud `4x H100 (80 GB SXM5)`** (`val_loss = 3.0696`, `val_ppl = 21.53`, `~1.76M tok/s`) are all complete and benchmarked locally on both OpenAI GPT-2 and our custom-trained weights.
+> **Status:** From-scratch GPT-2 124M architecture, pluggable KV cache, real 1/2/3/4-bit packing, full TurboQuant (`TurboQuant_mse` + `TurboQuant_prod` + attention sinks), and full 10B-token FineWeb-Edu pretraining on **Lambda Cloud `4x H100 (80 GB SXM5)`** (`val_loss = 3.0696`, `val_ppl = 21.53`, `~1.76M tok/s`) are all complete and benchmarked locally on both OpenAI GPT-2 and our custom-trained weights.
 
 > **Hardware note:** Local development, KV-cache/TurboQuant inference benchmarks, and training smoke tests run on a single **NVIDIA RTX 4070 Super (12 GB)**. Full 10B-token pretraining runs on **Lambda Cloud `4x NVIDIA H100 (80 GB SXM5)`** (104 vCPUs, 900 GiB RAM, 11 TiB NVMe SSD, Lambda Stack 24.04) via PyTorch DDP (`torchrun`).
 
