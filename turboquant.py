@@ -1,6 +1,8 @@
 import torch
 import math
 
+from bitpack import pack_bits, unpack_bits
+
 def make_random_rotation(dim, seed=0):
     """Building a fixed random orthogonal (dim x dim) rotation matrix Pi"""
     gen = torch.Generator().manual_seed(seed)
@@ -57,11 +59,11 @@ def build_lloyd_max_codebook(dim, bits, n_iters=100):
     weights = (1.0 - t ** 2).clamp(min=0.0) ** ((dim -3)/ 2.0)
     weights = weights /weights.sum()
 
-    #2 starting the centroids spread across +- 3 std dev std = 1/sqrt(dim)
+    #2. starting the centroids spread across +- 3 std dev std = 1/sqrt(dim)
     std = dim ** -0.5
     centroids = torch.linspace(-3.0 * std, 3.0 * std, n_levels)
 
-    #3 lloyd-max loop: alternate midpoint boundaries and weighted averages for centroids
+    #3. lloyd-max loop: alternate midpoint boundaries and weighted averages for centroids
     for _ in range(n_iters):
         boundaries = 0.5 * (centroids[:-1] + centroids[1:])
         bucket_ids = torch.bucketize(t, boundaries)
@@ -105,7 +107,7 @@ def make_qjl_matrix(dim, seed=1):
 
 def quantize_prod(x, pi, boundaries, centroids, s_mat):
     """
-    TurboQuant_prod (for Keys):
+    turboQuant_prod (for Keys):
       1: compress x with (b - 1)-bit TurboQuant_mse
       2: compress the leftover residual r = x - x_mse using 1-bit QJL signs
     """
@@ -130,6 +132,156 @@ def dequantize_prod(indices, norm, signs, r_norm, pi, centroids, s_mat):
     scale = math.sqrt(math.pi / 2.0) / dim
     qjl_correction = scale * r_norm * (signs.float() @ s_mat)
     return x_mse + qjl_correction
+
+
+def _append_tuple(old, new):
+    """helper: concatenate matching cached tensors along dim=2 (sequence length)."""
+    if old is None:
+        return new
+    return tuple(torch.cat([a, b], dim=2) for a, b in zip(old, new))
+
+
+class TurboQuantKVCache:
+    """
+    drop-in replacement for KVCache that compresses K and V with TurboQuant.
+      - First `sink_tokens` tokens (attention sinks): kept uncompressed in FP16
+      - Remaining tokens:
+          - Keys:   TurboQuant_prod (if use_qjl=True) or TurboQuant_mse
+          - Values: TurboQuant_mse
+    """
+
+    def __init__(self, n_layer, head_dim=64, bits=3, use_qjl=True, sink_tokens=0, device="cpu"):
+        if use_qjl and bits < 2:
+            raise ValueError("use_qjl=True needs bits >= 2 (at least 1 MSE bit + 1 QJL bit)")
+
+        self.n_layer = n_layer
+        self.head_dim = head_dim
+        self.bits = bits
+        self.use_qjl = use_qjl
+        self.sink_tokens = sink_tokens
+        self.v_bits = bits
+        self.k_bits = (bits - 1) if use_qjl else bits
+
+        # precompute fixed random rotation Pi, QJL matrix S, and Lloyd-Max codebooks once
+        self.pi = make_random_rotation(head_dim, seed=42).to(device)
+        self.s_mat = make_qjl_matrix(head_dim, seed=99).to(device)
+
+        v_c, v_b = build_lloyd_max_codebook(head_dim, self.v_bits)
+        self.v_centroids = v_c.to(device)
+        self.v_boundaries = v_b.to(device)
+
+        k_c, k_b = build_lloyd_max_codebook(head_dim, self.k_bits)
+        self.k_centroids = k_c.to(device)
+        self.k_boundaries = k_b.to(device)
+
+        # uncompressed FP16 slots for the first `sink_tokens` attention-sink tokens
+        self.k_sink = [None] * n_layer
+        self.v_sink = [None] * n_layer
+
+        # each layer stores a tuple of bit-packed tensors + FP16 norms
+        self.k_cache = [None] * n_layer
+        self.v_cache = [None] * n_layer
+
+    @property
+    def seq_len(self):
+        sink_len = 0 if self.k_sink[0] is None else self.k_sink[0].size(2)
+        quant_len = 0 if self.v_cache[0] is None else self.v_cache[0][0].size(2)
+        return sink_len + quant_len
+
+    def update(self, layer_idx, k_new, v_new):
+        orig_dtype = k_new.dtype
+        T = k_new.size(2)
+
+        # 1. route the very first `sink_tokens` tokens into uncompressed FP16 storage
+        cur_sink = 0 if self.k_sink[layer_idx] is None else self.k_sink[layer_idx].size(2)
+        n_to_sink = min(T, max(0, self.sink_tokens - cur_sink))
+
+        if n_to_sink > 0:
+            k_s = k_new[:, :, :n_to_sink, :].half()
+            v_s = v_new[:, :, :n_to_sink, :].half()
+            if self.k_sink[layer_idx] is None:
+                self.k_sink[layer_idx] = k_s
+                self.v_sink[layer_idx] = v_s
+            else:
+                self.k_sink[layer_idx] = torch.cat([self.k_sink[layer_idx], k_s], dim=2)
+                self.v_sink[layer_idx] = torch.cat([self.v_sink[layer_idx], v_s], dim=2)
+
+        # 2. compress and BIT-PACK all remaining incoming tokens with TurboQuant
+        k_q = k_new[:, :, n_to_sink:, :]
+        v_q = v_new[:, :, n_to_sink:, :]
+
+        if k_q.size(2) > 0:
+            v_idx, v_norm = quantize_mse(v_q.float(), self.pi, self.v_boundaries)
+            v_packed = pack_bits(v_idx, self.v_bits)
+            self.v_cache[layer_idx] = _append_tuple(
+                self.v_cache[layer_idx], (v_packed, v_norm.half())
+            )
+
+            if self.use_qjl:
+                k_idx, k_norm, k_signs, k_rnorm = quantize_prod(
+                    k_q.float(), self.pi, self.k_boundaries, self.k_centroids, self.s_mat
+                )
+                k_packed = pack_bits(k_idx, self.k_bits)
+                signs_packed = pack_bits((k_signs > 0).to(torch.uint8), 1)
+                self.k_cache[layer_idx] = _append_tuple(
+                    self.k_cache[layer_idx], (k_packed, k_norm.half(), signs_packed, k_rnorm.half())
+                )
+            else:
+                k_idx, k_norm = quantize_mse(k_q.float(), self.pi, self.k_boundaries)
+                k_packed = pack_bits(k_idx, self.k_bits)
+                self.k_cache[layer_idx] = _append_tuple(
+                    self.k_cache[layer_idx], (k_packed, k_norm.half())
+                )
+
+        # 3. unpack + dequantize and reassemble [FP16 sink tokens] + [TurboQuant tokens]
+        k_parts, v_parts = [], []
+
+        if self.k_sink[layer_idx] is not None:
+            k_parts.append(self.k_sink[layer_idx].to(orig_dtype))
+            v_parts.append(self.v_sink[layer_idx].to(orig_dtype))
+
+        if self.v_cache[layer_idx] is not None:
+            v_packed_all, v_norm_all = self.v_cache[layer_idx]
+            v_idx_all = unpack_bits(v_packed_all, self.v_bits)
+            v_hat = dequantize_mse(v_idx_all, v_norm_all.float(), self.pi, self.v_centroids)
+            v_parts.append(v_hat.to(orig_dtype))
+
+            if self.use_qjl:
+                k_packed_all, k_norm_all, signs_packed_all, k_rnorm_all = self.k_cache[layer_idx]
+                k_idx_all = unpack_bits(k_packed_all, self.k_bits)
+                k_signs_all = unpack_bits(signs_packed_all, 1).to(torch.int8) * 2 - 1
+                k_hat = dequantize_prod(
+                    k_idx_all, k_norm_all.float(), k_signs_all, k_rnorm_all.float(),
+                    self.pi, self.k_centroids, self.s_mat,
+                )
+            else:
+                k_packed_all, k_norm_all = self.k_cache[layer_idx]
+                k_idx_all = unpack_bits(k_packed_all, self.k_bits)
+                k_hat = dequantize_mse(k_idx_all, k_norm_all.float(), self.pi, self.k_centroids)
+            k_parts.append(k_hat.to(orig_dtype))
+
+        k_all = k_parts[0] if len(k_parts) == 1 else torch.cat(k_parts, dim=2)
+        v_all = v_parts[0] if len(v_parts) == 1 else torch.cat(v_parts, dim=2)
+        return k_all, v_all
+
+    def memory_bytes(self):
+        """
+        ACTUAL PyTorch bytes allocated in this cache (sinks + bit-packed K/V + FP16 norms).
+        Same exact measurement as KVCache.memory_bytes() — no estimates!
+        """
+        total = 0
+        for layer_idx in range(self.n_layer):
+            if self.k_sink[layer_idx] is not None:
+                total += self.k_sink[layer_idx].numel() * self.k_sink[layer_idx].element_size()
+                total += self.v_sink[layer_idx].numel() * self.v_sink[layer_idx].element_size()
+            if self.v_cache[layer_idx] is not None:
+                for t in self.v_cache[layer_idx]:
+                    total += t.numel() * t.element_size()
+            if self.k_cache[layer_idx] is not None:
+                for t in self.k_cache[layer_idx]:
+                    total += t.numel() * t.element_size()
+        return total
+
 
 if __name__ == "__main__":
     dim = 64 # gpt2 head_dim
