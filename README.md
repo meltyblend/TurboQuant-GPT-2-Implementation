@@ -305,6 +305,8 @@ Evaluated on a 308-token passage (64-token prefill, 244 next-token predictions, 
 | `19,000` | `3.0723` | `21.59` |
 | **`19,072` (Final)** | **`3.0696`** | **`21.53`** |
 
+![GPT-2 124M FineWeb-Edu 10B Training and Validation Loss Curve](assets/training_loss_curve.png)
+
 **Local Generation Check (`python generate.py --checkpoint gpt2_fineweb10B.pt --turboquant_bits 4 --temperature 0.8`):**
 - Generated 150 coherent, on-topic tokens on an RTX 4070 Super with a **1.59 MB** real bit-packed 4-bit KV cache (`159` tokens, vs. `11.18 MB` in FP32 — **7.0× smaller**).
 
@@ -325,6 +327,8 @@ Evaluated on a 308-token passage (64-token prefill, 244 next-token predictions, 
 | 2-bit MSE only | `4` | `566.77` | `+431.86` | `1.3627` | `36.1%` | `1,677.9 KB` | `13.2×` |
 | 2-bit Prod (QJL) | `0` | `879.60` | `+744.69` | `1.9204` | `25.0%` | `1,640.5 KB` | `13.5×` |
 | 2-bit Prod (QJL) | `4` | `893.07` | `+758.17` | `1.8957` | `27.9%` | `1,763.2 KB` | `12.5×` |
+
+![TurboQuant KV-Cache Ablation Comparing OpenAI GPT-2 and Custom FineWeb-Edu 10B GPT-2](assets/turboquant_ablation.png)
 
 - **Cross-model comparison:** Our custom FineWeb-Edu model reproduced the exact same QJL variance gap (`0.7675 / 0.1354 = 5.7×` higher KL at 4-bit vs. OpenAI's `6.4×`), confirming it is a structural property of `head_dim = 64`. Its slightly higher overall 4-bit KL (`0.1239` vs. OpenAI's `0.0331`) is consistent with single-epoch `0.0`-dropout pretraining producing sharper, less noise-regularized KV activations than OpenAI's multi-epoch `0.1`-dropout training.
 
