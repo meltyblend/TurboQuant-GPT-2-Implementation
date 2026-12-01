@@ -32,6 +32,16 @@ class KVCache:
 
         return self.k[layer_idx], self.v[layer_idx]
 
+    def memory_bytes(self):
+        # total bytes currently stored across all layers for both k and v
+        total = 0
+        for k_tensor, v_tensor in zip(self.k, self.v):
+            if k_tensor is not None:
+                #numel() = count of numbers, element_size() =bytes per number 4 for f32
+                total += k_tensor.numel() * k_tensor.element_size()
+                total += v_tensor.numel() * v_tensor.element_size()
+            return total
+
 if __name__ ==  "__main__":
     # small standalone test with fake random tensors (no gpt2 is used here)
 
